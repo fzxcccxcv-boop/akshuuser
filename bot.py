@@ -2059,7 +2059,7 @@ def create_handlers(client: TelegramClient, state: AccountState, executor: Comma
         if not is_authorized(event) or not first_seen(event):
             return
         if not VOICE_OK:
-            await respond(event, "❌ Voice engine not installed (`pip install pytgcalls`)")
+            await respond(event, "❌ Voice engine not installed (`pip install py-tgcalls`)")
             return
         if event.is_private:
             await respond(event, "❌ Use in a group with an active voice chat")
@@ -2076,7 +2076,7 @@ def create_handlers(client: TelegramClient, state: AccountState, executor: Comma
         if not is_authorized(event) or not first_seen(event):
             return
         if not VOICE_OK:
-            await respond(event, "❌ Voice engine not installed (`pip install pytgcalls`)")
+            await respond(event, "❌ Voice engine not installed (`pip install py-tgcalls`)")
             return
         slot = int(event.pattern_match.group(1) or 1)
         if not 1 <= slot <= MAX_SLOTS:
@@ -2091,7 +2091,7 @@ def create_handlers(client: TelegramClient, state: AccountState, executor: Comma
             return
         out = f"🔊 Slot {slot} looping on {len(played)} account(s) @ vol {chat_volume(state, event.chat_id)}"
         if failed:
-            out += "\n⚠️ Failed: " + ", ".join(failed[:5])
+            out += "\n⚠️ Failed: " + "\n".join(failed[:5])
         await client.send_message(event.chat_id, out)
     
     @client.on(events.NewMessage(pattern=r"^-leave$"))
@@ -2613,249 +2613,6 @@ _load_api_profile()
 ASK_PHONE, ASK_CODE, ASK_2FA = range(3)
 pending_logins: dict = {}
 
-# ════════════════════════════════════════════════════════════════
-#   WEB DASHBOARD API + RENDER PORT BINDING
-# ════════════════════════════════════════════════════════════════
-import secrets as _secrets
-from functools import wraps as _wraps
-
-try:
-    from flask import Flask as _Flask, request as _request, jsonify as _jsonify
-    _FLASK_AVAILABLE = True
-except ImportError:
-    _FLASK_AVAILABLE = False
-
-WEB_ADMIN_TOKEN = os.environ.get("ADMIN_API_TOKEN") or _secrets.token_urlsafe(24)
-if not os.environ.get("ADMIN_API_TOKEN"):
-    print(f"⚠️  ADMIN_API_TOKEN not set — generated a temporary one for this run:\n"
-          f"    {WEB_ADMIN_TOKEN}\n"
-          f"    Set ADMIN_API_TOKEN in your environment to keep it stable across restarts.")
-
-web_pending: dict = {}
-_telethon_loop = asyncio.new_event_loop()
-
-
-def _run_telethon_loop():
-    asyncio.set_event_loop(_telethon_loop)
-    _telethon_loop.run_forever()
-
-
-threading.Thread(target=_run_telethon_loop, daemon=True).start()
-
-
-def _run_async(coro, timeout=30):
-    future = asyncio.run_coroutine_threadsafe(coro, _telethon_loop)
-    return future.result(timeout=timeout)
-
-
-def _deploy_web_account(owner_id, phone, session_string):
-    accounts_list = db.get_accounts(owner_id)
-    existing = {a.get("slot") for a in accounts_list}
-    slot = 0
-    while slot in existing:
-        slot += 1
-    acct = {
-        "slot": slot, "phone": phone, "name": f"Account {slot + 1}",
-        "session_string": session_string, "hosted": True, "cmds": 0,
-    }
-    db.add_account(owner_id, acct)
-    runner.start_userbot(owner_id, slot, TELEGRAM_API_ID, TELEGRAM_API_HASH, session_string, str(owner_id))
-    return {
-        "uid": owner_id, "slot": slot, "phone": phone, "name": acct["name"],
-        "status": "running", "uptime": "0h 0m 0s", "cmds": 0,
-    }
-
-
-def _get_bind_port() -> int:
-    # Render injects PORT (default 10000); fallback to WEB_PORT or 8081 locally
-    raw = os.environ.get("PORT") or os.environ.get("WEB_PORT") or "8081"
-    return int(raw)
-
-
-if _FLASK_AVAILABLE:
-    web_app = _Flask(__name__ + "_userbot_web")
-
-    def _require_token(fn):
-        @_wraps(fn)
-        def _wrapped(*a, **kw):
-            auth = _request.headers.get("Authorization", "")
-            token = auth.split(" ", 1)[1] if auth.lower().startswith("bearer ") else _request.args.get("token", "")
-            if not token or not _secrets.compare_digest(token, WEB_ADMIN_TOKEN):
-                return _jsonify({"error": "unauthorized"}), 401
-            return fn(*a, **kw)
-        return _wrapped
-
-    @web_app.after_request
-    def _cors(resp):
-        resp.headers["Access-Control-Allow-Origin"] = "*"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
-        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
-        return resp
-
-    @web_app.route("/")
-    @web_app.route("/api/health")
-    def _web_health():
-        return _jsonify({"status": "ok", "api_ready": _api_ready(), "running": runner.running_count()})
-
-    @web_app.route("/api/userbot/accounts")
-    @_require_token
-    def _list_accounts():
-        out = []
-        for uid_str in db.get_all_users():
-            uid = int(uid_str)
-            for acct in db.get_accounts(uid):
-                slot = acct.get("slot", 0)
-                out.append({
-                    "uid": uid, "slot": slot,
-                    "phone": acct.get("phone", "unknown"),
-                    "name": acct.get("name", "Userbot"),
-                    "status": "running" if runner.is_running(uid, slot) else "stopped",
-                    "uptime": runner.get_uptime(uid, slot),
-                    "cmds": acct.get("cmds", 0),
-                })
-        return _jsonify({"accounts": out})
-
-    @web_app.route("/api/userbot/accounts/<int:uid>/<int:slot>/start", methods=["POST"])
-    @_require_token
-    def _start_account(uid, slot):
-        acct = db.get_account(uid, slot)
-        if not acct:
-            return _jsonify({"error": "not found"}), 404
-        ok = runner.start_userbot(uid, slot, TELEGRAM_API_ID, TELEGRAM_API_HASH,
-                                   acct.get("session_string", ""), str(uid))
-        return _jsonify({"ok": ok})
-
-    @web_app.route("/api/userbot/accounts/<int:uid>/<int:slot>/stop", methods=["POST"])
-    @_require_token
-    def _stop_account(uid, slot):
-        runner.stop_userbot(uid, slot)
-        return _jsonify({"ok": True})
-
-    @web_app.route("/api/userbot/accounts/<int:uid>/<int:slot>/restart", methods=["POST"])
-    @_require_token
-    def _restart_account(uid, slot):
-        acct = db.get_account(uid, slot)
-        if not acct:
-            return _jsonify({"error": "not found"}), 404
-        ok = runner.restart_userbot(uid, slot, TELEGRAM_API_ID, TELEGRAM_API_HASH,
-                                     acct.get("session_string", ""), str(uid))
-        return _jsonify({"ok": ok})
-
-    @web_app.route("/api/userbot/accounts/<int:uid>/<int:slot>", methods=["DELETE"])
-    @_require_token
-    def _logout_account(uid, slot):
-        runner.stop_userbot(uid, slot)
-        db.remove_account(uid, slot)
-        try:
-            os.remove(get_session_path(f"u{uid}_s{slot}") + ".session")
-        except OSError:
-            pass
-        return _jsonify({"ok": True})
-
-    @web_app.route("/api/userbot/login/send_code", methods=["POST"])
-    @_require_token
-    def _login_send_code():
-        data = _request.get_json(force=True, silent=True) or {}
-        phone = (data.get("phone") or "").strip()
-        owner_id = int(data.get("owner_id", OWNER_ID))
-        if not phone:
-            return _jsonify({"status": "error", "message": "phone required"}), 400
-        if not _api_ready():
-            return _jsonify({"status": "error",
-                              "message": "Telegram API ID/hash not configured on the server (see /setapi)."}), 400
-        try:
-            async def _send():
-                client = TelegramClient(StringSession(), TELEGRAM_API_ID, TELEGRAM_API_HASH)
-                await client.connect()
-                result = await client.send_code_request(phone)
-                return client, result.phone_code_hash
-            client, phone_code_hash = _run_async(_send())
-            pending_id = _secrets.token_urlsafe(16)
-            web_pending[pending_id] = {
-                "client": client, "phone": phone,
-                "phone_code_hash": phone_code_hash, "owner_id": owner_id,
-            }
-            return _jsonify({"status": "ok", "pending_id": pending_id})
-        except FloodWaitError as e:
-            return _jsonify({"status": "error", "message": f"Flood wait: try again in {e.seconds}s"}), 429
-        except Exception as e:
-            return _jsonify({"status": "error", "message": str(e)[:200]}), 400
-
-    @web_app.route("/api/userbot/login/verify_code", methods=["POST"])
-    @_require_token
-    def _login_verify_code():
-        data = _request.get_json(force=True, silent=True) or {}
-        pending_id = data.get("pending_id")
-        code = (data.get("code") or "").strip()
-        pending = web_pending.get(pending_id)
-        if not pending:
-            return _jsonify({"status": "error", "message": "Session expired, start again."}), 400
-        client = pending["client"]
-        try:
-            async def _verify():
-                await client.sign_in(pending["phone"], code, phone_code_hash=pending["phone_code_hash"])
-                return client.session.save()
-            session_string = _run_async(_verify())
-            web_pending.pop(pending_id, None)
-            account = _deploy_web_account(pending["owner_id"], pending["phone"], session_string)
-            return _jsonify({"status": "ok", "account": account})
-        except SessionPasswordNeededError:
-            return _jsonify({"status": "needs_2fa"})
-        except PhoneCodeInvalidError:
-            return _jsonify({"status": "error", "message": "Wrong code, try again."}), 400
-        except PhoneCodeExpiredError:
-            web_pending.pop(pending_id, None)
-            return _jsonify({"status": "error", "message": "Code expired, request a new one."}), 400
-        except Exception as e:
-            return _jsonify({"status": "error", "message": str(e)[:200]}), 400
-
-    @web_app.route("/api/userbot/login/verify_password", methods=["POST"])
-    @_require_token
-    def _login_verify_password():
-        data = _request.get_json(force=True, silent=True) or {}
-        pending_id = data.get("pending_id")
-        password = data.get("password") or ""
-        pending = web_pending.get(pending_id)
-        if not pending:
-            return _jsonify({"status": "error", "message": "Session expired, start again."}), 400
-        client = pending["client"]
-        try:
-            async def _verify():
-                await client.sign_in(password=password)
-                return client.session.save()
-            session_string = _run_async(_verify())
-            web_pending.pop(pending_id, None)
-            account = _deploy_web_account(pending["owner_id"], pending["phone"], session_string)
-            return _jsonify({"status": "ok", "account": account})
-        except Exception:
-            return _jsonify({"status": "error", "message": "Wrong 2FA password"}), 400
-
-    def start_web_api():
-        port = _get_bind_port()
-        t = threading.Thread(target=lambda: web_app.run(host="0.0.0.0", port=port), daemon=True)
-        t.start()
-        print(f"🌐 Userbot dashboard & Render health server listening on 0.0.0.0:{port}")
-else:
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    class _FallbackHealthHandler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            body = json.dumps({"status": "ok", "api_ready": _api_ready()}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *args):
-            pass
-
-    def start_web_api():
-        port = _get_bind_port()
-        srv = ThreadingHTTPServer(("0.0.0.0", port), _FallbackHealthHandler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        print(f"🌐 Render health server listening on 0.0.0.0:{port} (install flask for full dashboard API)")
-
 
 # ════════════════════════════════════════════════════════════════════════════════
 #   FONT STYLES & HELPERS
@@ -3074,7 +2831,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     text = (
         "╭──────────────────────────────╮\n"
-        f"│   ✦  {double_struck('SID PREMIUM HOSTER')}  ✦   │\n"
+        f"│   ✦  {double_struck('AKSHUXMARCO PREMIUM HOSTER')}  ✦   │\n"
         "├──────────────────────────────┤\n"
         f"│  👋 {bold_serif('Welcome')}, {bold_serif(name)}\n"
         f"│  ⚡ {sans_bold('Advance V6')}   •   🚀 {script('Fast & Secure')}\n"
@@ -3100,8 +2857,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         is_video_note = welcome_video.get("is_video_note", False)
         try:
             if is_video_note:
-                await update.message.reply_video_note(
-                    video_note=file_id, caption=text, parse_mode=ParseMode.MARKDOWN,
+                await update.message.reply_video_note(video_note=file_id)
+                await update.message.reply_text(
+                    text, parse_mode=ParseMode.MARKDOWN,
                     reply_markup=InlineKeyboardMarkup(keyboard),
                 )
             else:
@@ -3115,7 +2873,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         intro = await update.message.reply_text(
             f"╭──────────────────────────────╮\n"
-            f"│  ✦  {double_struck('SID PREMIUM HOSTER')}  ✦  │\n"
+            f"│  ✦  {double_struck('AKSHUXMARCO PREMIUM HOSTER')}  ✦  │\n"
             f"╰──────────────────────────────╯\n\n"
             f"⏳ {sans_bold('Initializing secure control panel')}...",
             parse_mode=ParseMode.MARKDOWN,
@@ -3123,11 +2881,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await animate_text(
             intro,
             [
-                f"╭──────────────────────────────╮\n│  ✦  {double_struck('SID PREMIUM HOSTER')}  ✦  │\n╰──────────────────────────────╯\n\n⚡ {sans_bold('Loading')} · `▱▱▱▱▱`",
-                f"╭──────────────────────────────╮\n│  ✦  {double_struck('SID PREMIUM HOSTER')}  ✦  │\n╰──────────────────────────────╯\n\n⚡ {sans_bold('Loading')} · `▰▱▱▱▱`",
-                f"╭──────────────────────────────╮\n│  ✦  {double_struck('SID PREMIUM HOSTER')}  ✦  │\n╰──────────────────────────────╯\n\n⚡ {sans_bold('Loading')} · `▰▰▰▱▱`",
-                f"╭──────────────────────────────╮\n│  ✦  {double_struck('SID PREMIUM HOSTER')}  ✦  │\n╰──────────────────────────────╯\n\n⚡ {sans_bold('Loading')} · `▰▰▰▰▱`",
-                f"╭──────────────────────────────╮\n│  ✦  {double_struck('SID PREMIUM HOSTER')}  ✦  │\n╰──────────────────────────────╯\n\n✅ {sans_bold('Control panel ready')} · `▰▰▰▰▰`",
+                f"╭──────────────────────────────╮\n│  ✦  {double_struck('AKSHUXMARCO PREMIUM HOSTER')}  ✦  │\n╰──────────────────────────────╯\n\n⚡ {sans_bold('Loading')} · `▱▱▱▱▱`",
+                f"╭──────────────────────────────╮\n│  ✦  {double_struck('AKSHUXMARCO PREMIUM HOSTER')}  ✦  │\n╰──────────────────────────────╯\n\n⚡ {sans_bold('Loading')} · `▰▱▱▱▱`",
+                f"╭──────────────────────────────╮\n│  ✦  {double_struck('AKSHUXMARCO PREMIUM HOSTER')}  ✦  │\n╰──────────────────────────────╯\n\n⚡ {sans_bold('Loading')} · `▰▰▰▱▱`",
+                f"╭──────────────────────────────╮\n│  ✦  {double_struck('AKSHUXMARCO PREMIUM HOSTER')}  ✦  │\n╰──────────────────────────────╯\n\n⚡ {sans_bold('Loading')} · `▰▰▰▰▱`",
+                f"╭──────────────────────────────╮\n│  ✦  {double_struck('AKSHUXMARCO PREMIUM HOSTER')}  ✦  │\n╰──────────────────────────────╯\n\n✅ {sans_bold('Control panel ready')} · `▰▰▰▰▰`",
             ],
             delay=0.10,
         )
@@ -3257,7 +3015,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_blocked(update): return
     text = (
-        f"⚡ {double_struck('SID Advance V6')} — {script('Userbot Features')}\n{DIV}\n\n"
+        f"⚡ {double_struck('AKSHUXMARCO Advance V6')} — {script('Userbot Features')}\n{DIV}\n\n"
         f"⚔️ {bold_serif('Spam Loops')}: {mono('-null -rebel -akshu -dipesh -marco -sid -arcons -rox')}\n"
         f"💥 {bold_serif('Fast Spam')}: {mono('-spam <text>  -rr <text>  -stop')}\n"
         f"👻 {bold_serif('Ghost')}: {mono('-haunt  -copycat  -ghost  -purge')}\n"
@@ -3419,7 +3177,7 @@ async def _deploy_userbot(update, context, uid, session_string, phone, msg):
             f"{TOP}\n║  🎉  {bold_serif('Deploy Successful')}  🎉  ║\n{BOT}\n\n"
             f"✅ {sans_bold('Account')} : {mono('#' + str(acc_num))}\n"
             f"📱 {sans_bold('Phone')}   : {mono(phone if phone else 'N/A')}\n"
-            f"⚡ {sans_bold('Version')} : {mono('SID Advance V6')}\n\n{DIV}\n"
+            f"⚡ {sans_bold('Version')} : {mono('AKSHUXMARCO Advance V6')}\n\n{DIV}\n"
             f"🔹 {italic_serif('Kisi bhi chat mein')} {mono('-menu')} {italic_serif('bhejo')}\n"
             f"🔹 /myaccounts {italic_serif('se sab accounts dekho')}",
             parse_mode=ParseMode.MARKDOWN,
@@ -3436,7 +3194,7 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await owner_only(update):
         return
     reply = update.message.reply_to_message
-    text_arg = " ".join(context.args).strip()
+    text_arg = " ".join(context.args or []).strip()
     if not reply and not text_arg:
         await update.message.reply_text(f"📝 {script('Reply to any message with')} {mono('/broadcast')}", parse_mode=ParseMode.MARKDOWN)
         return
@@ -3710,7 +3468,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if data == "commands":
         await query.message.reply_text(
-            f"⚡ {double_struck('SID Advance V6')} — {script('Commands')}\n{DIV}\n"
+            f"⚡ {double_struck('AKSHUXMARCO Advance V6')} — {script('Commands')}\n{DIV}\n"
             f"📢 {mono('-null -rebel -akshu -dipesh -marco -sid -arcons -rox')}\n"
             f"💥 {mono('-spam <text>  -rr <text>  -stop')}\n"
             f"👻 {mono('-haunt -copycat -ghost -purge')}\n"
@@ -3895,11 +3653,10 @@ def main():
         app.job_queue.run_repeating(auto_health_check, interval=300, first=60)
 
     logger.info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-    logger.info("🤖  SID Premium Hoster Bot STARTED!")
+    logger.info("🤖  AKSHUXMARCO Premium Hoster Bot STARTED!")
     logger.info(f"👑  Owner ID: {OWNER_ID}")
     logger.info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
-    start_web_api()
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
